@@ -19,6 +19,7 @@ from PIL import Image
 from transformers import BatchEncoding, PretrainedConfig, TensorType
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.awq import AWQConfig
 from vllm.model_executor.models.intern_vit import (InternVisionModel,
@@ -1066,7 +1067,7 @@ class InternVLChatModel(nn.Module, SupportsMultiModal, SupportsPP,
             prefix=maybe_prefix(prefix, "language_model"),
         )
 
-        self.mlp1 = self._init_mlp1(config)
+        self.mlp1 = self._init_mlp1(config, quant_config)
 
         self.img_context_token_id = None
         self.video_context_token_id = None
@@ -1112,16 +1113,24 @@ class InternVLChatModel(nn.Module, SupportsMultiModal, SupportsPP,
         else:
             return InternVisionPatchModel(config.vision_config)
 
-    def _init_mlp1(self, config: PretrainedConfig) -> nn.Sequential:
+    def _init_mlp1(self, config: PretrainedConfig, quant_config: Optional[QuantizationConfig]) -> nn.Sequential:
         vit_hidden_size = config.vision_config.hidden_size
         llm_hidden_size = config.text_config.hidden_size
+        mlp_in_dim = vit_hidden_size * int(1 / self.downsample_ratio)**2
 
         return nn.Sequential(
-            nn.LayerNorm(vit_hidden_size * int(1 / self.downsample_ratio)**2),
-            nn.Linear(vit_hidden_size * int(1 / self.downsample_ratio)**2,
-                      llm_hidden_size),
+            nn.LayerNorm(mlp_in_dim),
+            ColumnParallelLinear(mlp_in_dim,
+                llm_hidden_size,
+                bias=True,
+                quant_config=quant_config,
+                return_bias=False),
             nn.GELU(),
-            nn.Linear(llm_hidden_size, llm_hidden_size),
+            RowParallelLinear(llm_hidden_size,
+                llm_hidden_size,
+                bias=True,
+                quant_config=quant_config,
+                return_bias=False)
         )
 
     def pixel_shuffle(self, x, scale_factor=0.5):
